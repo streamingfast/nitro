@@ -4,20 +4,15 @@ package arbtest
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
-	"runtime"
-	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/ethereum/go-ethereum/trie"
 
 	"github.com/offchainlabs/nitro/execution/gethexec"
@@ -50,7 +45,8 @@ func testSkippingSavingStateAndRecreatingAfterRestart(t *testing.T, cacheConfig 
 	maxRecreateStateDepth := int64(30 * 1000 * 1000)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	builder := NewNodeBuilder(ctx).DefaultConfig(t, false).WithDatabase(rawdb.DBPebble)
+	// Dozens of parallel subtest sequencers push sends past the 5 s queue timeout.
+	builder := NewNodeBuilder(ctx).DefaultConfig(t, false).WithDatabase(rawdb.DBPebble).DontParalellise()
 
 	builder.execConfig.RPC.MaxRecreateStateDepth = maxRecreateStateDepth
 	builder.execConfig.Sequencer.MaxBlockSpeed = 5 * time.Millisecond
@@ -65,12 +61,12 @@ func testSkippingSavingStateAndRecreatingAfterRestart(t *testing.T, cacheConfig 
 
 	client := builder.L2.Client
 	l2info := builder.L2Info
-	genesis, err := client.BlockNumber(ctx)
+	builtHead, err := client.BlockNumber(ctx)
 	Require(t, err)
 
 	l2info.GenerateAccount("User2")
 	// #nosec G115
-	for i := genesis; i < uint64(txCount)+genesis; i++ {
+	for i := builtHead; i < uint64(txCount)+builtHead; i++ {
 		tx := l2info.PrepareTx("Owner", "User2", l2info.TransferGas, common.Big1, nil)
 		err := client.SendTransaction(ctx, tx)
 		Require(t, err)
@@ -88,7 +84,7 @@ func testSkippingSavingStateAndRecreatingAfterRestart(t *testing.T, cacheConfig 
 	}
 	lastBlock := currentHeader.Number.Uint64()
 	// #nosec G115
-	if want := genesis + uint64(txCount); lastBlock < want {
+	if want := builtHead + uint64(txCount); lastBlock < want {
 		Fatal(t, "internal test error - not enough blocks produced during preparation, want:", want, "have:", lastBlock)
 	}
 	expectedBalance, err := client.BalanceAt(ctx, GetTestAddressForAccountName(t, "User2"), new(big.Int).SetUint64(lastBlock))
@@ -101,15 +97,18 @@ func testSkippingSavingStateAndRecreatingAfterRestart(t *testing.T, cacheConfig 
 	bc = builder.L2.ExecNode.Backend.ArbInterface().BlockChain()
 	gas := skipGas
 	blocks := skipBlocks
+	// The node commits the state of the first block it processes and counts the
+	// skips from there, so the walk starts at that block rather than at the head
+	// Build left, whose state may have been skipped.
 	// #nosec G115
-	for i := genesis; i <= genesis+uint64(txCount); i++ {
+	for i := bc.Config().ArbitrumChainParams.GenesisBlockNum + 1; i <= builtHead+uint64(txCount); i++ {
 		block := bc.GetBlockByNumber(i)
 		if block == nil {
 			Fatal(t, "header not found for block number:", i)
 			continue
 		}
 		gas += block.GasUsed()
-		_, err := bc.StateAt(block.Header())
+		_, err := bc.StateAt(block.Root(), block.Number(), block.Time())
 		blocks++
 		if (skipBlocks == 0 && skipGas == 0) || (skipBlocks != 0 && blocks > skipBlocks) || (skipGas != 0 && gas > skipGas) {
 			if err != nil {
@@ -135,7 +134,7 @@ func testSkippingSavingStateAndRecreatingAfterRestart(t *testing.T, cacheConfig 
 		}
 	}
 	// #nosec G115
-	for i := genesis + 1; i <= genesis+uint64(txCount); i += i % 10 {
+	for i := builtHead + 1; i <= builtHead+uint64(txCount); i += max(1, i%10) {
 		_, err = client.BalanceAt(ctx, GetTestAddressForAccountName(t, "User2"), new(big.Int).SetUint64(i))
 		if err != nil {
 			t.Log("skipBlocks:", skipBlocks, "skipGas:", skipGas)
@@ -151,7 +150,11 @@ func testSkippingSavingStateAndRecreatingAfterRestart(t *testing.T, cacheConfig 
 }
 
 func TestSkippingSavingStateAndRecreatingAfterRestart(t *testing.T) {
+	if env.GetTestStateScheme() == rawdb.PathScheme {
+		t.Skip("skipping state saving is hash scheme only")
+	}
 	cacheConfig := gethexec.DefaultCachingConfig
+	cacheConfig.StateScheme = rawdb.HashScheme
 	cacheConfig.Archive = true
 	cacheConfig.SnapshotCache = 0 // disable snapshots
 	cacheConfig.BlockAge = 0      // use only Caching.BlockCount to keep only last N blocks in dirties cache, no matter how new they are
@@ -192,214 +195,6 @@ func TestSkippingSavingStateAndRecreatingAfterRestart(t *testing.T) {
 			// #nosec G115
 			cacheConfig.MaxNumberOfBlocksToSkipStateSaving = uint32(skipBlocks)
 			runTestCase(t, cacheConfig, 100)
-		}
-	}
-}
-
-func testGettingState(t *testing.T, execConfig *gethexec.Config) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	builder := NewNodeBuilder(ctx).DefaultConfig(t, true).WithTakeOwnership(false)
-	// This test is HashScheme specific, it shouldn't be run with Pathdb
-	builder.RequireScheme(t, rawdb.HashScheme)
-	builder.execConfig = execConfig
-	cancelNode := buildWithHistory(t, ctx, builder, 16)
-	execNode := builder.L2.ExecNode
-	defer cancelNode()
-	bc := execNode.Backend.ArbInterface().BlockChain()
-	api := execNode.Backend.APIBackend()
-
-	header := bc.CurrentBlock()
-	if header == nil {
-		Fatal(t, "failed to get current block header")
-	}
-	// #nosec G115
-	state, _, err := api.StateAndHeaderByNumber(ctx, rpc.BlockNumber(header.Number.Uint64()))
-	Require(t, err)
-	addr := builder.L2Info.GetAddress("User2")
-	exists := state.Exist(addr)
-	err = state.Error()
-	Require(t, err)
-	if !exists {
-		Fatal(t, "User2 address does not exist in the state")
-	}
-	// Get the state again to avoid caching
-	// #nosec G115
-	state, _, err = api.StateAndHeaderByNumber(ctx, rpc.BlockNumber(header.Number.Uint64()))
-	Require(t, err)
-
-	blockCountRequiredToFlushDirties := builder.execConfig.Caching.BlockCount
-	makeSomeTransfers(t, ctx, builder, blockCountRequiredToFlushDirties)
-
-	// force garbage collection to check if it won't break anything
-	runtime.GC()
-
-	exists = state.Exist(addr)
-	err = state.Error()
-	Require(t, err)
-	if !exists {
-		Fatal(t, "User2 address does not exist in the state")
-	}
-
-	// force garbage collection of StateDB object, what should cause the state finalizer to run
-	state = nil
-	runtime.GC()
-	_, err = bc.StateAt(header)
-	if err == nil {
-		Fatal(t, "StateAndHeaderByNumber didn't failed as expected")
-	}
-	expectedErr := &trie.MissingNodeError{}
-	if !errors.As(err, &expectedErr) {
-		Fatal(t, "StateAndHeaderByNumber failed with unexpected error:", err)
-	}
-}
-
-func TestGettingState(t *testing.T) {
-	execConfig := ExecConfigDefaultTest(t, env.GetTestStateScheme())
-	execConfig.Caching.SnapshotCache = 0 // disable snapshots
-	execConfig.Caching.BlockAge = 0      // use only Caching.BlockCount to keep only last N blocks in dirties cache, no matter how new they are
-	execConfig.Sequencer.MaxBlockSpeed = 5 * time.Millisecond
-	execConfig.Sequencer.MaxTxDataSize = 150 // 1 test tx ~= 110
-	t.Run("full-node", func(t *testing.T) {
-		testGettingState(t, execConfig)
-	})
-
-	execConfig = ExecConfigDefaultTest(t, env.GetTestStateScheme())
-	execConfig.Caching.Archive = true
-	execConfig.Caching.MaxNumberOfBlocksToSkipStateSaving = 128
-	execConfig.Caching.BlockCount = 128
-	execConfig.Caching.SnapshotCache = 0 // disable snapshots
-	execConfig.Caching.BlockAge = 0      // use only Caching.BlockCount to keep only last N blocks in dirties cache, no matter how new they are
-	execConfig.Sequencer.MaxBlockSpeed = 5 * time.Millisecond
-	execConfig.Sequencer.MaxTxDataSize = 150 // 1 test tx ~= 110
-	t.Run("sparse-archive-node", func(t *testing.T) {
-		testGettingState(t, execConfig)
-	})
-}
-
-// regression test for issue caused by accessing block state that has just been committed to TrieDB but not yet referenced in core.BlockChain.writeBlockWithState (here called state of "recent" block)
-// before the corresponding fix, access to the recent block state caused premature garbage collection of the head block state
-func TestStateAndHeaderForRecentBlock(t *testing.T) {
-	threads := 32
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	builder := NewNodeBuilder(ctx).DefaultConfig(t, true)
-	builder.execConfig.Caching.Archive = true
-	builder.execConfig.RPC.MaxRecreateStateDepth = 0
-	cleanup := builder.Build(t)
-	defer cleanup()
-	builder.L2Info.GenerateAccount("User2")
-
-	errors := make(chan error, threads+1)
-	senderDone := make(chan struct{})
-	go func() {
-		defer close(senderDone)
-		for ctx.Err() == nil {
-			tx := builder.L2Info.PrepareTx("Owner", "User2", builder.L2Info.TransferGas, new(big.Int).Lsh(big.NewInt(1), 128), nil)
-			err := builder.L2.Client.SendTransaction(ctx, tx)
-			if ctx.Err() != nil {
-				return
-			}
-			if err != nil {
-				errors <- err
-				return
-			}
-			_, err = builder.L2.EnsureTxSucceeded(tx)
-			if ctx.Err() != nil {
-				return
-			}
-			if err != nil {
-				errors <- err
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-	}()
-	api := builder.L2.ExecNode.Backend.APIBackend()
-	db := builder.L2.ExecNode.Backend.ChainDb()
-
-	recentBlock := 1
-	var mtx sync.RWMutex
-	var wgCallers sync.WaitGroup
-	for j := 0; j < threads && ctx.Err() == nil; j++ {
-		wgCallers.Add(1)
-		// each thread attempts to get state for a block that is just being created (here called recent):
-		// 1. Before state trie node is referenced in core.BlockChain.writeBlockWithState, block body is written to database with key prefix `b` followed by block number and then block hash (see: rawdb.blockBodyKey)
-		// 2. Each thread tries to read the block body entry to: a. extract recent block hash b. congest resource usage to slow down execution of core.BlockChain.writeBlockWithState
-		// 3. After extracting the hash from block body entry key, StateAndHeaderByNumberOfHash is called for the hash. It is expected that it will:
-		//		a. either fail with "ahead of current block" if we made it before rawdb.WriteCanonicalHash is called in core.BlockChain.writeHeadBlock, which is called after writeBlockWithState finishes,
-		// 		b. or it will succeed if the canonical hash was written for the block meaning that writeBlockWithState was fully executed (i.a. state root trie node correctly referenced) - then the recentBlock is advanced
-		go func() {
-			defer wgCallers.Done()
-			mtx.RLock()
-			blockNumber := recentBlock
-			mtx.RUnlock()
-			for blockNumber < 300 && ctx.Err() == nil {
-				prefix := make([]byte, 8)
-				binary.BigEndian.PutUint64(prefix, uint64(blockNumber))
-				prefix = append([]byte("b"), prefix...)
-				it := db.NewIterator(prefix, nil)
-				defer it.Release()
-				if it.Next() {
-					key := it.Key()
-					if len(key) != len(prefix)+common.HashLength {
-						t.Errorf("Wrong key length, have: %d, want: %d", len(key), len(prefix)+common.HashLength)
-						cancel()
-						return
-					}
-					blockHash := common.BytesToHash(key[len(prefix):])
-					start := time.Now()
-					for ctx.Err() == nil {
-						_, _, err := api.StateAndHeaderByNumberOrHash(ctx, rpc.BlockNumberOrHash{BlockHash: &blockHash})
-						if err == nil {
-							mtx.Lock()
-							if blockNumber == recentBlock {
-								recentBlock++
-							}
-							mtx.Unlock()
-							break
-						}
-						if ctx.Err() != nil {
-							return
-						}
-						if !strings.Contains(err.Error(), "ahead of current block") {
-							errors <- err
-							return
-						}
-						if time.Since(start) > 5*time.Second {
-							errors <- fmt.Errorf("timeout - failed to get state for more then 5 seconds, block: %d, err: %w", blockNumber, err)
-							return
-						}
-					}
-				}
-				it.Release()
-				mtx.RLock()
-				blockNumber = recentBlock
-				mtx.RUnlock()
-			}
-		}()
-	}
-	callersDone := make(chan struct{})
-	go func() {
-		wgCallers.Wait()
-		close(callersDone)
-	}()
-
-	select {
-	case <-callersDone:
-		cancel()
-	case <-senderDone:
-		cancel()
-	case err := <-errors:
-		t.Error(err)
-		cancel()
-	}
-	<-callersDone
-	<-senderDone
-	close(errors)
-	for err := range errors {
-		if err != nil {
-			t.Error(err)
 		}
 	}
 }

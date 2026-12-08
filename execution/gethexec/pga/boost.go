@@ -4,6 +4,8 @@
 package pga
 
 import (
+	"math/bits"
+
 	"github.com/offchainlabs/nitro/util/arbmath"
 )
 
@@ -28,4 +30,12 @@ func SizeFactorBips(txSize, maxTxDataSize int, exponent uint) arbmath.UBips {
 		}
 	}
 	return factor
+}
+
+func scaleBoostBySize(boost uint64, txSize, maxTxDataSize int, exponent uint) uint64 {
+	factor := SizeFactorBips(txSize, maxTxDataSize, exponent)
+	// Div64 cannot panic because factor never exceeds OneInUBips, so the quotient fits in 64 bits.
+	hi, lo := bits.Mul64(boost, uint64(factor))
+	scaled, _ := bits.Div64(hi, lo, uint64(arbmath.OneInUBips))
+	return scaled
 }

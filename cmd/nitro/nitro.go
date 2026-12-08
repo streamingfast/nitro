@@ -58,7 +58,7 @@ import (
 	"github.com/offchainlabs/nitro/nitroversion"
 	"github.com/offchainlabs/nitro/solgen/go/bridgegen"
 	"github.com/offchainlabs/nitro/solgen/go/precompilesgen"
-	"github.com/offchainlabs/nitro/solgen/go/rollupgen"
+	"github.com/offchainlabs/nitro/solgen/go/v3_2_0/rollupgen"
 	legacystaker "github.com/offchainlabs/nitro/staker/legacy"
 	"github.com/offchainlabs/nitro/staker/validatorwallet"
 	nitroutil "github.com/offchainlabs/nitro/util"
@@ -456,7 +456,14 @@ func mainImpl() int {
 		return 1
 	}
 
-	executionDB, initDataReader, l2BlockChain, dbFreshlyCreated, err := nitroinit.OpenInitializeExecutionDB(ctx, stack, nodeConfig, new(big.Int).SetUint64(nodeConfig.Chain.ID), gethexec.DefaultCacheConfigFor(&nodeConfig.Execution.Caching), tracer, &nodeConfig.Persistent, l1Client, rollupAddrs)
+	persistentConfig, err := nitroinit.ResolvePersistentConfig(stack, nodeConfig)
+	if err != nil {
+		log.Error("error resolving persistent config", "err", err)
+		return 1
+	}
+	cacheConfig := gethexec.DefaultCacheConfigFor(&nodeConfig.Execution.Caching)
+	cacheConfig.TrieJournalDirectory = stack.ResolvePath("triedb")
+	executionDB, initDataReader, l2BlockChain, dbFreshlyCreated, err := nitroinit.OpenInitializeExecutionDB(ctx, stack, nodeConfig, new(big.Int).SetUint64(nodeConfig.Chain.ID), cacheConfig, tracer, persistentConfig, l1Client, rollupAddrs)
 	deferFuncs = append(deferFuncs, func() { closeDb(executionDB, "executionDB") })
 	if l2BlockChain != nil {
 		deferFuncs = append(deferFuncs, func() { l2BlockChain.Stop() })
@@ -465,6 +472,11 @@ func mainImpl() int {
 		pflag.Usage()
 		log.Error("error initializing database", "err", err)
 		return 1
+	}
+	if cacheConfig.TrieJournalDirectory != "" {
+		if err := nitroinit.DeleteDatabaseTrieJournal(executionDB); err != nil {
+			log.Warn("failed to delete trie journal from database", "err", err)
+		}
 	}
 
 	shouldValidate, err := nitroinit.ShouldValidateGenesisAssertion(l2BlockChain.CurrentBlock(), l2BlockChain.Genesis().Hash(), &nodeConfig.Init)
@@ -481,7 +493,7 @@ func mainImpl() int {
 		}
 	}
 
-	consensusDB, err := nitroinit.OpenConsensusDB(stack, nodeConfig)
+	consensusDB, err := nitroinit.OpenConsensusDB(stack, persistentConfig)
 	if consensusDB != nil {
 		deferFuncs = append(deferFuncs, func() { closeDb(consensusDB, "consensusDB") })
 	}
@@ -660,7 +672,7 @@ func mainImpl() int {
 			count = 0
 		}
 		if count == 0 {
-			err = consensusNode.TxStreamer.AddFakeInitMessage()
+			err = consensusNode.TxStreamer.AddFakeInitMessage(ctx)
 			if err != nil {
 				panic(err)
 			}
@@ -759,7 +771,7 @@ func mainImpl() int {
 	signal.Notify(sigint, os.Interrupt, syscall.SIGTERM)
 
 	if err == nil && nodeConfig.Init.IsReorgRequested() {
-		err = nitroinit.InitReorg(nodeConfig.Init, chainInfo.ChainConfig, consensusNode.InboxTracker, consensusNode.TxStreamer, consensusNode.MessageExtractor)
+		err = nitroinit.InitReorg(nodeConfig.Init, chainInfo.ChainConfig, consensusNode.InboxTracker)
 		if err != nil {
 			fatalErrChan <- fmt.Errorf("error reorging per init config: %w", err)
 		} else if nodeConfig.Init.ThenQuit {

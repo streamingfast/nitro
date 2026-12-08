@@ -13,12 +13,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -33,18 +35,17 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 
 	"github.com/offchainlabs/nitro/arbnode"
 	"github.com/offchainlabs/nitro/arbos/programs"
-	"github.com/offchainlabs/nitro/bold/protocol"
 	"github.com/offchainlabs/nitro/cmd/chaininfo"
 	"github.com/offchainlabs/nitro/cmd/conf"
 	"github.com/offchainlabs/nitro/cmd/nitro/config"
 	"github.com/offchainlabs/nitro/execution/gethexec"
-	"github.com/offchainlabs/nitro/solgen/go/rollupgen"
 	"github.com/offchainlabs/nitro/statetransfer"
 	"github.com/offchainlabs/nitro/util/dbutil"
 	"github.com/offchainlabs/nitro/util/testhelpers"
@@ -472,7 +473,7 @@ func TestEmptyDatabaseDir(t *testing.T) {
 	}
 }
 
-func TestOpenInitializeExecutionDBIncompatibleStateScheme(t *testing.T) {
+func TestOpenInitializeExecutionDBStateScheme(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -485,10 +486,18 @@ func TestOpenInitializeExecutionDBIncompatibleStateScheme(t *testing.T) {
 	defer stack.Close()
 
 	nodeConfig := config.NodeConfigDefault
-	nodeConfig.Execution.Caching.StateScheme = rawdb.PathScheme
 	nodeConfig.Chain.ID = 42161
 	nodeConfig.Node = *arbnode.ConfigDefaultL2Test()
 	nodeConfig.Init.DevInit = true
+
+	// no database yet: an unset state scheme tunes pebble for hash
+	persistentConfig, err := ResolvePersistentConfig(stack, &nodeConfig)
+	Require(t, err)
+	if got := persistentConfig.Pebble.Experimental.ReadSamplingMultiplier; got != conf.HashdbReadSamplingMultiplier {
+		t.Fatalf("unset state scheme without a database got read sampling multiplier %d", got)
+	}
+
+	nodeConfig.Execution.Caching.StateScheme = rawdb.PathScheme
 	nodeConfig.Init.DevInitAddress = "0x3f1Eae7D46d88F08fc2F8ed27FCb2AB183EB2d0E"
 	nodeConfig.Init.ValidateGenesisAssertion = false
 
@@ -527,6 +536,33 @@ func TestOpenInitializeExecutionDBIncompatibleStateScheme(t *testing.T) {
 	blockchain.Stop()
 	err = executionDB.Close()
 	Require(t, err)
+
+	// opening with an unset state scheme follows the stored one
+	nodeConfig.Execution.Caching.StateScheme = ""
+	cacheConfig := gethexec.DefaultCacheConfigFor(&nodeConfig.Execution.Caching)
+	executionDB, _, blockchain, _, err = OpenInitializeExecutionDB(
+		ctx,
+		stack,
+		&nodeConfig,
+		new(big.Int).SetUint64(nodeConfig.Chain.ID),
+		cacheConfig,
+		nil,
+		&nodeConfig.Persistent,
+		l1Client,
+		chaininfo.RollupAddresses{},
+	)
+	Require(t, err)
+	if cacheConfig.StateScheme != rawdb.PathScheme || blockchain.TrieDB().Scheme() != rawdb.PathScheme {
+		t.Fatalf("unset state scheme resolved to %q, trie db uses %q", cacheConfig.StateScheme, blockchain.TrieDB().Scheme())
+	}
+	blockchain.Stop()
+	err = executionDB.Close()
+	Require(t, err)
+	persistentConfig, err = ResolvePersistentConfig(stack, &nodeConfig)
+	Require(t, err)
+	if got := persistentConfig.Pebble.Experimental.ReadSamplingMultiplier; got != conf.PathdbReadSamplingMultiplier {
+		t.Fatalf("unset state scheme on path database got read sampling multiplier %d", got)
+	}
 
 	// opening with a different state scheme errors
 	nodeConfig.Execution.Caching.StateScheme = rawdb.HashScheme
@@ -1343,7 +1379,7 @@ func tarDirs(t *testing.T, root string, archivePath string, dirs ...string) {
 			if err := tarWriter.WriteHeader(header); err != nil || info.IsDir() {
 				return err
 			}
-			file, err := os.Open(filePath)
+			file, err := os.Open(filePath) // #nosec G122
 			if err != nil {
 				return err
 			}
@@ -1805,7 +1841,8 @@ func TestOpenExistingExecutionDBAllowsDatabaseOpenedButNeverInitialized(t *testi
 }
 
 // An unreadable database must not be mistaken for an empty one, because the caller responds
-// to empty by initializing a fresh chain in its place.
+// to empty by initializing a fresh chain in its place. Pebble treats on-disk corruption found
+// while reading as fatal, so the refusal surfaces as a panic rather than as a returned error.
 func TestOpenExistingExecutionDBRefusesUnreadableDatabase(t *testing.T) {
 	t.Parallel()
 
@@ -1818,7 +1855,7 @@ func TestOpenExistingExecutionDBRefusesUnreadableDatabase(t *testing.T) {
 	Require(t, err)
 	batch := db.NewBatch()
 	for i := 0; i < 20000; i++ {
-		Require(t, batch.Put([]byte{byte(i >> 8), byte(i)}, make([]byte, 200)))
+		Require(t, batch.Put([]byte{byte(i >> 8), byte(i)}, make([]byte, 200))) // #nosec G115
 	}
 	Require(t, batch.Write())
 	Require(t, db.Compact(nil, nil))
@@ -1837,29 +1874,34 @@ func TestOpenExistingExecutionDBRefusesUnreadableDatabase(t *testing.T) {
 		data, err := os.ReadFile(path)
 		Require(t, err)
 		// Flipping bytes in place keeps the file size, which pebble checks on open, so the
-		// failure surfaces from the iterator rather than from the open.
+		// failure surfaces from the first read rather than from the open.
 		for i := 100; i < len(data)/2; i++ {
 			data[i] ^= 0xff
 		}
-		Require(t, os.WriteFile(path, data, 0600))
+		Require(t, os.WriteFile(path, data, 0600)) // #nosec G703
 		corrupted++
 	}
 	require.NotZero(t, corrupted, "found no sstables to corrupt, the database layout might have changed")
 
+	// The stack is intentionally left open: after pebble aborts a read on corruption, its file
+	// cache still holds a reference to the poisoned sstable and Close panics on it.
 	reopenedStack, err := node.New(stackConfig)
 	Require(t, err)
-	defer reopenedStack.Close()
 
 	nodeConfig := config.NodeConfigDefault
-	_, _, _, _, err = OpenExistingExecutionDB(
-		reopenedStack,
-		&nodeConfig,
-		gethexec.DefaultCacheConfigFor(&nodeConfig.Execution.Caching),
-		nil,
-		&nodeConfig.Persistent,
-	)
-	require.Error(t, err)
-	require.ErrorContains(t, err, "cannot tell whether l2chaindata")
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, _, _, _, err = OpenExistingExecutionDB(
+			reopenedStack,
+			&nodeConfig,
+			gethexec.DefaultCacheConfigFor(&nodeConfig.Execution.Caching),
+			nil,
+			&nodeConfig.Persistent,
+		)
+	}()
+	require.NotNil(t, recovered, "opening a corrupted database must not succeed, got err=%v", err)
+	require.Contains(t, fmt.Sprint(recovered), "on-disk corruption")
 }
 
 // An interrupted database conversion leaves the canary next to partial data and no chain
@@ -2711,41 +2753,51 @@ func TestShouldValidateGenesisAssertion(t *testing.T) {
 }
 
 func TestValidateGenesisAssertion(t *testing.T) {
+	logHandler := testhelpers.InitTestLog(t, slog.LevelInfo)
+	validatedPattern := regexp.QuoteMeta("Genesis assertion validated")
+
 	genesisHash := common.HexToHash("0xaa")
-	otherHash := common.HexToHash("0xbb")
-	zeroState := rollupgen.AssertionState{GlobalState: rollupgen.GlobalState{}}
-	nonNullMatching := rollupgen.AssertionState{GlobalState: rollupgen.GlobalState{
-		Bytes32Vals: [2][32]byte{genesisHash, {}},
-		U64Vals:     [2]uint64{1, 0},
-	}}
-	nonNullMismatching := rollupgen.AssertionState{GlobalState: rollupgen.GlobalState{
-		Bytes32Vals: [2][32]byte{otherHash, {}},
-		U64Vals:     [2]uint64{1, 0},
-	}}
+	sendRoot := common.HexToHash("0xbb")
+	assertionHash := common.HexToHash("0xcc")
+	rollupAddrs := &chaininfo.RollupAddresses{
+		Rollup: common.HexToAddress("0x042b2e6c5e99d4c521bd49beed5e99651d9b0cf4"),
+		Bridge: common.HexToAddress("0x38f918d0e9f1b721edaa41302e399fa1b79333a9"),
+	}
 
 	for _, tc := range []struct {
-		name        string
-		before      rollupgen.AssertionState
-		after       rollupgen.AssertionState
-		hasAccounts bool
-		wantErrSub  string
+		name          string
+		kind          genesisAssertionKind
+		hasAccounts   bool
+		wantErrSub    string
+		wantValidated bool
 	}{
-		{"null assertion without accounts is allowed", zeroState, zeroState, false, ""},
-		{"null assertion with accounts is rejected", zeroState, zeroState, true, "accounts in the init data"},
-		{"non-null assertion with matching block hash is allowed", zeroState, nonNullMatching, false, ""},
-		{"non-null assertion with matching block hash and accounts is allowed", zeroState, nonNullMatching, true, ""},
-		{"non-null assertion with mismatching block hash is rejected", zeroState, nonNullMismatching, false, "doesn't match the genesis blockHash"},
+		{name: "null assertion without accounts is allowed", kind: genesisNull, hasAccounts: false, wantValidated: true},
+		{name: "null assertion with accounts is rejected", kind: genesisNull, hasAccounts: true, wantErrSub: "accounts in the init data"},
+		{name: "assertion matching the local genesis is allowed", kind: genesisMatchesLocal, hasAccounts: false, wantValidated: true},
+		{name: "assertion matching the local genesis is allowed with accounts", kind: genesisMatchesLocal, hasAccounts: true, wantValidated: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			info := &protocol.AssertionCreatedInfo{BeforeState: tc.before, AfterState: tc.after}
-			err := validateGenesisAssertion(info, [32]byte{}, genesisHash, common.Hash{}, tc.hasAccounts)
+			logHandler.Clear()
+			// None of these kinds reach the parent chain, so a nil userLogic is
+			// enough. genesisAnchored does, and the GenesisAssertionMigratedChain
+			// scenarios in system_tests/v2/genesis cover it.
+			err := validateGenesisAssertion(context.Background(), tc.kind, assertionHash, genesisHash, sendRoot, tc.hasAccounts, nil, rollupAddrs, big.NewInt(412346))
 			if tc.wantErrSub == "" {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, tc.wantErrSub)
 			}
+			require.Equal(t, tc.wantValidated, logHandler.WasLoggedAtLevel(validatedPattern, slog.LevelInfo))
 		})
 	}
+}
+
+func TestAssertionExistsShortCircuitsOnZeroHash(t *testing.T) {
+	// getAssertionStorage reverts on the zero hash, so it must never be asked.
+	// A nil userLogic proves we didn't.
+	exists, err := assertionExists(context.Background(), nil, [32]byte{})
+	require.NoError(t, err)
+	require.False(t, exists)
 }
 
 func Require(t *testing.T, err error, text ...interface{}) {
@@ -2757,4 +2809,17 @@ func gracefulShutdown(t *testing.T, ctx context.Context, server *http.Server) {
 	if err := server.Shutdown(ctx); err != nil {
 		t.Logf("HTTP server shutdown error: %v", err)
 	}
+}
+
+func TestDeleteDatabaseTrieJournal(t *testing.T) {
+	kvdb, err := pebble.New(t.TempDir(), 16, 16, "", false, nil)
+	require.NoError(t, err)
+	db := rawdb.NewDatabase(kvdb)
+	defer db.Close()
+
+	require.NoError(t, DeleteDatabaseTrieJournal(db))
+
+	rawdb.WriteTrieJournal(db, []byte{1, 2, 3})
+	require.NoError(t, DeleteDatabaseTrieJournal(db))
+	require.Empty(t, rawdb.ReadTrieJournal(db))
 }

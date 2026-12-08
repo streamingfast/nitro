@@ -15,7 +15,7 @@ on:
 
 jobs:
   changes:
-    if: github.event_name != 'merge_group'
+    if: github.event_name != 'merge_group' && (github.event_name != 'pull_request_target' || github.event.action != 'edited' || github.event.changes.base)
     uses: ./.github/workflows/_detect-changes.yml
     secrets: inherit
     permissions:
@@ -26,7 +26,9 @@ jobs:
     runs-on: ubuntu-4
     timeout-minutes: 10
     needs: changes
-    if: always()
+    # changes skips a merge_group run by design and a title or body edit by
+    # its guard. Only the edit should skip this job.
+    if: always() && (github.event_name == 'merge_group' || needs.changes.result != 'skipped')
     permissions:
       statuses: write
       pull-requests: read
