@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/holiman/uint256"
 	"github.com/spf13/pflag"
 
 	"github.com/ethereum/go-ethereum/arbitrum/retryables"
@@ -194,51 +195,42 @@ func PreCheckTx(bc *core.BlockChain, chainConfig *params.ChainConfig, header *ty
 	// carry Difficulty = 1, so a difficulty-based check would wrongly disable
 	// the timestamp-gated fork rules (Shanghai and later).
 	rules := chainConfig.Rules(header.Number, true, header.Time, extraInfo.ArbOSFormatVersion)
-	intrinsic, err := core.IntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), tx.To() == nil, rules, params.CostPerStateByte)
+	if arbos.ArbOSVersion() >= params.ArbosVersion_70 {
+		enabled, err := arbos.Features().IsCalldataPriceIncrease7976And7981Enabled()
+		if err != nil {
+			return err
+		}
+		rules.IsEIP7976 = enabled
+		rules.IsEIP7981 = enabled
+	}
+	value, overflow := uint256.FromBig(tx.Value())
+	if overflow {
+		return core.ErrInsufficientFunds
+	}
+	intrinsic, err := core.IntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), sender, tx.To(), value, rules)
 	if err != nil {
 		return err
 	}
-	if tx.Gas() < intrinsic.Sum() {
+	if tx.Gas() < intrinsic {
 		return core.ErrIntrinsicGas
+	}
+	if arbos.ArbOSVersion() >= params.ArbosVersion_40 {
+		floorEnabled, err := arbos.Features().IsIncreasedCalldataPriceEnabled()
+		if err != nil {
+			return err
+		}
+		if floorEnabled {
+			floor, err := core.FloorDataGas(rules, sender, tx.To(), value, tx.Data(), tx.AccessList())
+			if err != nil {
+				return err
+			}
+			if tx.Gas() < floor {
+				return core.ErrFloorDataGas
+			}
+		}
 	}
 	if config.Strictness < TxPreCheckerStrictnessLikelyCompatible {
 		return nil
-	}
-	if options != nil {
-		if err := options.Check(extraInfo.L1BlockNumber, header.Time, statedb); err != nil {
-			conditionalTxRejectedByTxPreCheckerCurrentStateCounter.Inc(1)
-			return err
-		}
-		conditionalTxAcceptedByTxPreCheckerCurrentStateCounter.Inc(1)
-		if config.RequiredStateAge > 0 {
-			now := time.Now().Unix()
-			oldHeader := header
-			blocksTraversed := uint(0)
-			// find a block that's old enough
-			// #nosec G115
-			for now-int64(oldHeader.Time) < config.RequiredStateAge &&
-				(config.RequiredStateMaxBlocks <= 0 || blocksTraversed < config.RequiredStateMaxBlocks) &&
-				oldHeader.Number.Uint64() > 0 {
-				previousHeader := bc.GetHeader(oldHeader.ParentHash, oldHeader.Number.Uint64()-1)
-				if previousHeader == nil {
-					break
-				}
-				oldHeader = previousHeader
-				blocksTraversed++
-			}
-			if !headerreader.HeadersEqual(oldHeader, header) {
-				secondOldStatedb, err := bc.StateAt(oldHeader)
-				if err != nil {
-					return fmt.Errorf("failed to get old state: %w", err)
-				}
-				oldExtraInfo := types.DeserializeHeaderExtraInformation(oldHeader)
-				if err := options.Check(oldExtraInfo.L1BlockNumber, oldHeader.Time, secondOldStatedb); err != nil {
-					conditionalTxRejectedByTxPreCheckerOldStateCounter.Inc(1)
-					return arbitrum_types.WrapOptionsCheckError(err, "conditions check failed for old state")
-				}
-			}
-			conditionalTxAcceptedByTxPreCheckerOldStateCounter.Inc(1)
-		}
 	}
 	balance := statedb.GetBalance(sender)
 	cost := tx.Cost()
@@ -254,22 +246,72 @@ func PreCheckTx(bc *core.BlockChain, chainConfig *params.ChainConfig, header *ty
 	}
 	dataCost, _ := arbos.L1PricingState().GetPosterInfo(tx, l1pricing.BatchPosterAddress, brotliCompressionLevel)
 	dataGas := arbmath.BigDiv(dataCost, header.BaseFee)
-	if tx.Gas() < intrinsic.Sum()+dataGas.Uint64() {
+	if tx.Gas() < intrinsic+dataGas.Uint64() {
 		return core.ErrIntrinsicGas
+	}
+	// Checked last: an invalid tx must get the same error with or without conditions.
+	if options != nil {
+		return checkConditionalOptions(bc, header, extraInfo.L1BlockNumber, statedb, options, config)
 	}
 	return nil
 }
 
-func (c *TxPreChecker) PublishTransaction(ctx context.Context, tx *types.Transaction, options *arbitrum_types.ConditionalOptions) error {
-	if options != nil {
+func checkConditionalOptions(bc *core.BlockChain, header *types.Header, l1BlockNumber uint64, statedb *state.StateDB, options *arbitrum_types.ConditionalOptions, config *TxPreCheckerConfig) error {
+	if err := options.Check(l1BlockNumber, header.Time, statedb); err != nil {
+		conditionalTxRejectedByTxPreCheckerCurrentStateCounter.Inc(1)
+		return err
+	}
+	conditionalTxAcceptedByTxPreCheckerCurrentStateCounter.Inc(1)
+	if config.RequiredStateAge <= 0 {
+		return nil
+	}
+	now := time.Now().Unix()
+	oldHeader := header
+	blocksTraversed := uint(0)
+	// find a block that's old enough
+	// #nosec G115
+	for now-int64(oldHeader.Time) < config.RequiredStateAge &&
+		(config.RequiredStateMaxBlocks <= 0 || blocksTraversed < config.RequiredStateMaxBlocks) &&
+		oldHeader.Number.Uint64() > 0 {
+		previousHeader := bc.GetHeader(oldHeader.ParentHash, oldHeader.Number.Uint64()-1)
+		if previousHeader == nil {
+			break
+		}
+		oldHeader = previousHeader
+		blocksTraversed++
+	}
+	if !headerreader.HeadersEqual(oldHeader, header) {
+		secondOldStatedb, err := bc.StateAt(oldHeader.Root, oldHeader.Number, oldHeader.Time)
+		if err != nil {
+			return fmt.Errorf("failed to get old state: %w", err)
+		}
+		oldExtraInfo := types.DeserializeHeaderExtraInformation(oldHeader)
+		if err := options.Check(oldExtraInfo.L1BlockNumber, oldHeader.Time, secondOldStatedb); err != nil {
+			conditionalTxRejectedByTxPreCheckerOldStateCounter.Inc(1)
+			return arbitrum_types.WrapOptionsCheckError(err, "conditions check failed for old state")
+		}
+	}
+	conditionalTxAcceptedByTxPreCheckerOldStateCounter.Inc(1)
+	return nil
+}
+
+func (c *TxPreChecker) PublishTransaction(ctx context.Context, tx *types.Transaction, params arbitrum_types.PublishTxnRequestParams) (arbitrum_types.TxReceipt, error) {
+	if params.Conditional != nil {
 		release, ok := c.pendingConditionalTxs.admit(c.config().MaxPendingConditionalTxs)
 		if !ok {
-			return ErrTooManyPendingConditionalTxs
+			return nil, ErrTooManyPendingConditionalTxs
 		}
 		defer release()
 	}
+	if err := c.precheck(ctx, tx, params.Conditional); err != nil {
+		return nil, err
+	}
+	return c.TransactionPublisher.PublishTransaction(ctx, tx, params)
+}
+
+func (c *TxPreChecker) precheck(ctx context.Context, tx *types.Transaction, options *arbitrum_types.ConditionalOptions) error {
 	block := c.bc.CurrentBlock()
-	statedb, err := c.bc.StateAt(block)
+	statedb, err := c.bc.StateAt(block.Root, block.Number, block.Time)
 	if err != nil {
 		return err
 	}
@@ -281,10 +323,7 @@ func (c *TxPreChecker) PublishTransaction(ctx context.Context, tx *types.Transac
 	if err != nil {
 		return err
 	}
-	if err := c.checkFilteredAddresses(ctx, tx, block); err != nil {
-		return err
-	}
-	return c.TransactionPublisher.PublishTransaction(ctx, tx, options)
+	return c.checkFilteredAddresses(ctx, tx, block)
 }
 
 func (c *TxPreChecker) PublishExpressLaneTransaction(ctx context.Context, msg *timeboost.ExpressLaneSubmission) error {
@@ -302,7 +341,7 @@ func (c *TxPreChecker) PublishExpressLaneTransaction(ctx context.Context, msg *t
 	}
 
 	block := c.bc.CurrentBlock()
-	statedb, err := c.bc.StateAt(block)
+	statedb, err := c.bc.StateAt(block.Root, block.Number, block.Time)
 	if err != nil {
 		return err
 	}
@@ -340,7 +379,7 @@ func (c *TxPreChecker) PublishExpressLaneTransaction(ctx context.Context, msg *t
 
 func (c *TxPreChecker) PublishAuctionResolutionTransaction(ctx context.Context, tx *types.Transaction) error {
 	block := c.bc.CurrentBlock()
-	statedb, err := c.bc.StateAt(block)
+	statedb, err := c.bc.StateAt(block.Root, block.Number, block.Time)
 	if err != nil {
 		return err
 	}
@@ -366,7 +405,7 @@ func (c *TxPreChecker) checkFilteredAddresses(ctx context.Context, tx *types.Tra
 	if c.txFilterer == nil || c.backend == nil || c.config().Strictness < TxPreCheckerStrictnessAlwaysCompatible {
 		return nil
 	}
-	statedb, err := c.bc.StateAt(header)
+	statedb, err := c.bc.StateAt(header.Root, header.Number, header.Time)
 	if err != nil {
 		return err
 	}

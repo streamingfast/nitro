@@ -1,3 +1,16 @@
+## v3.13.0-fh3.0
+
+* Bumped to [3.13.0](https://github.com/OffchainLabs/nitro/releases/tag/v3.13.0).
+    * Several configuration flags were removed: `--node.message-extraction.*`, `execution.expose-multi-gas`, `blocks-reexecutor.validate-multigas`, `execution.caching.state-size-tracking` and `node.batch-poster.use-access-lists`. Delete them from config files before upgrading.
+    * `--chain` no longer accepts a legacy Arbitrum genesis. Use chain-info or `--genesis`.
+    * Receipts no longer have the `multiGasUsed` field. It was never part of the Firehose block.
+* Updated `go-ethereum` to [e4b75aeb78](https://github.com/streamingfast/go-ethereum/commit/e4b75aeb788d1ddaa0709c8d8dd48cc3cdc13c68), which brings the go-ethereum revision pinned by nitro v3.13.0 (upstream geth v1.17.7). The Firehose output of blocks up to ArbOS 61 does not change.
+* Added ArbOS 70 (Amsterdam). No chain has scheduled it, but this release applies it if one does. From the upgrade block on:
+    * Every non-zero ETH transfer made by the EVM adds a `Transfer` log from `0xff…fe` (EIP-7708) to the call that moves the value, which shifts the receipt log indexes. Deposits and ArbOS transfers (fees, escrow, retryable refunds) add no log.
+    * A `SELFDESTRUCT` to itself keeps the balance, so its burn balance change is gone (EIP-8246).
+    * The upgrade block's internal transaction deploys the deterministic CREATE2 factory (EIP-7997), and Stylus calls are priced by argument count.
+* An ArbOS upgrade to a version from 62 to 69 is now accepted as a no-op instead of stopping the node.
+
 ## v3.12.4-fh3.0
 
 * Bumped to [3.12.4](https://github.com/OffchainLabs/nitro/releases/tag/v3.12.4).

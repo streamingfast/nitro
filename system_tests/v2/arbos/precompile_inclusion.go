@@ -1,4 +1,4 @@
-// Copyright 2026, Offchain Labs, Inc.
+// Copyright 2025-2026, Offchain Labs, Inc.
 // For license information, see https://github.com/OffchainLabs/nitro/blob/master/LICENSE.md
 
 package arbos
@@ -15,20 +15,18 @@ import (
 	"github.com/offchainlabs/nitro/system_tests/v2/systest"
 )
 
-// SkipOnRace: geth precompiles (p256Verify, …) hold a process-global ArbOS
-// version via SetArbosVersion. Running these version-pinned chains concurrently
-// makes their eth_calls race on that global, so they are excluded under -race
-// until the harness gains exclusive-run scheduling.
-var precompileInclusionTests = []systest.Scenario{
+// geth's p256Verify precompile keeps one process-wide ArbOS version, set on every
+// call, which cells at ArbOS 30 or later here and in P256Verify would race on.
+func init() {
 	systest.Test(testRunPrecompileInclusion,
-		systest.SkipOnRace(),
-		systest.MatrixArbOS(params.ArbosVersion_11, params.ArbosVersion_30, params.ArbosVersion_40, params.ArbosVersion_50, params.ArbosVersion_60),
-		systest.WithExecConfigOverride(precompileInclusionOverride)),
+		systest.WithExclusive(),
+		systest.MatrixArbOS(params.ArbosVersion_11, params.ArbosVersion_30, params.ArbosVersion_40, params.ArbosVersion_50, params.ArbosVersion_60, params.ArbosVersion_70),
+		systest.WithNodeConfig(precompileInclusionOverride))
 }
 
-func precompileInclusionOverride(cfg *gethexec.Config) {
-	cfg.TxPreChecker.Strictness = gethexec.TxPreCheckerStrictnessLikelyCompatible
-	cfg.RPC.RPCEVMTimeout = 30 * time.Second
+func precompileInclusionOverride(cfg *systest.NodeConfig, _ *systest.Env) {
+	cfg.Exec.TxPreChecker.Strictness = gethexec.TxPreCheckerStrictnessLikelyCompatible
+	cfg.Exec.RPC.RPCEVMTimeout = 30 * time.Second
 }
 
 var (
@@ -79,14 +77,14 @@ var (
 // matrix cell's ArbOS version.
 func testRunPrecompileInclusion(env *systest.Env) {
 	var cases []precompileCase
-	switch v := env.Spec.ArbOSVersion.UnwrapOr(0); v {
+	switch v := env.InitialArbOSVersion(); v {
 	case params.ArbosVersion_11:
 		cases = []precompileCase{ecrecover.Included(), bn256AddByzantium.Included(), blake2F.Included(), kzgPointEvaluation.NotIncluded(), p256Verify.NotIncluded(), bls12381G1Add.NotIncluded(), bls12381G1MultiExp.NotIncluded()}
 	case params.ArbosVersion_30:
 		cases = []precompileCase{ecrecover.Included(), bn256AddByzantium.Included(), kzgPointEvaluation.Included(), p256Verify.Included(), bls12381G1Add.NotIncluded(), bls12381G1MultiExp.NotIncluded()}
 	case params.ArbosVersion_40:
 		cases = []precompileCase{bn256AddByzantium.Included(), kzgPointEvaluation.Included(), p256Verify.Included(), bls12381G1Add.NotIncluded(), bls12381G1MultiExp.NotIncluded()}
-	case params.ArbosVersion_50, params.ArbosVersion_60:
+	case params.ArbosVersion_50, params.ArbosVersion_60, params.ArbosVersion_70:
 		cases = []precompileCase{kzgPointEvaluation.Included(), bls12381G1Add.Included(), bls12381G1MultiExp.Included()}
 	default:
 		env.True(false, "no precompile expectations for ArbOS version %d", v)

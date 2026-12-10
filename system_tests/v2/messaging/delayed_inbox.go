@@ -1,21 +1,26 @@
 // Copyright 2026, Offchain Labs, Inc.
 // For license information, see https://github.com/OffchainLabs/nitro/blob/master/LICENSE.md
 
-// Package messaging holds L1-backed tests: delayed inbox, deposits, bridging.
+// Package messaging holds L1-backed tests: delayed inbox, deposits, retryables,
+// and bridging.
 package messaging
 
 import (
+	"fmt"
 	"math/big"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/offchainlabs/nitro/system_tests/v2/systest"
 )
 
-var delayedInboxTests = []systest.Scenario{
-	systest.Test(testRunDelayInboxSimple, systest.WithL1()),
-	systest.Test(testRunDelayInboxBatch, systest.WithL1()),
-	systest.Test(testRunDepositETH, systest.WithL1()),
+func init() {
+	systest.Test(testRunDelayInboxSimple, systest.WithL1())
+	systest.Test(testRunDelayInboxBatch, systest.WithL1())
+	systest.Test(testRunDelayedMessagesSequencedInOrder, systest.WithL1(),
+		systest.WithNodeConfig(func(c *systest.NodeConfig, _ *systest.Env) { c.Node.DelayedSequencer.FinalizeDistance = 1 }))
+	systest.Test(testRunDepositETH, systest.WithL1(), systest.WithCheck(checkBlocksByNumber))
 }
 
 func testRunDelayInboxSimple(env *systest.Env) {
@@ -43,8 +48,39 @@ func testRunDelayInboxBatch(env *systest.Env) {
 	env.EqualBig(big.NewInt(3e12), env.L2.BalanceAt(user2), "balance after batched delayed txs")
 }
 
-// Migrated from system_tests/retryable_test.go::TestDepositETH (without the
-// flat-call-tracer tail)
+// Unlike testRunDelayInboxBatch, each message is posted separately, so the
+// sequencer decides the order rather than the caller.
+func testRunDelayedMessagesSequencedInOrder(env *systest.Env) {
+	const numMsgs = 5
+	transferEach := big.NewInt(1e12)
+
+	env.L2.Info.GenerateAccount("Sender")
+	env.L2.TransferBalance("Owner", "Sender", big.NewInt(1e18))
+
+	delayedBefore, err := env.L2.Consensus().GetParentChainDataSource().GetDelayedCount()
+	env.Require(err)
+	txs := make(types.Transactions, numMsgs)
+	recipients := make([]common.Address, numMsgs)
+	for i := range numMsgs {
+		name := fmt.Sprintf("DelayedRecipient%d", i)
+		env.L2.Info.GenerateAccount(name)
+		recipients[i] = env.L2.Info.GetAddress(name)
+		txs[i] = env.L2.Info.PrepareTx("Sender", name, env.L2.Info.TransferGas, transferEach, nil)
+		env.PostSignedTxToDelayedInbox(txs[i])
+	}
+
+	env.L2.WaitForDelayedCount(delayedBefore + numMsgs)
+	env.L1.WaitForDelayBlocks()
+
+	prevBlock := uint64(0)
+	for i, tx := range txs {
+		block := env.L2.Succeeds(tx, nil).BlockNumber.Uint64()
+		env.True(block > prevBlock, "delayed message %d sequenced in block %d, not after block %d", i, block, prevBlock)
+		prevBlock = block
+		env.EqualBig(transferEach, env.L2.BalanceAt(recipients[i]), "balance of delayed recipient %d", i)
+	}
+}
+
 func testRunDepositETH(env *systest.Env) {
 	// Deposit from L1 "User" (untouched on L2) so the credit can't overflow
 	// uint256 like the near-max Faucet would.
@@ -53,17 +89,14 @@ func testRunDepositETH(env *systest.Env) {
 
 	// EOA deposits credit the sender un-aliased; same address on L1/L2.
 	depositTarget := txOpts.From
-	oldBalance, err := env.L2.Client.BalanceAt(env.Ctx, depositTarget, nil)
-	env.Require(err, "L2 BalanceAt")
+	oldBalance := env.L2.BalanceAt(depositTarget)
 
-	l1tx, err := env.L1.DelayedInbox().DepositEth439370b1(&txOpts)
-	env.Require(err, "DepositEth")
-	l1Receipt := env.L1.EnsureTxSucceeded(l1tx)
+	l1Receipt := env.L1.Succeeds(env.L1.DelayedInbox().DepositEth439370b1(&txOpts))
 
 	env.L1.WaitForDelayBlocks()
-	l2Receipt := env.L2.EnsureTxSucceeded(env.LookupL2Tx(l1Receipt))
+	l2Receipt := env.L2.Succeeds(env.LookupL2Tx(l1Receipt), nil)
 
-	newBalance, err := env.L2.Client.BalanceAt(env.Ctx, depositTarget, l2Receipt.BlockNumber)
-	env.Require(err, "L2 BalanceAt")
+	newBalance := env.L2.BalanceAtBlock(depositTarget, l2Receipt.BlockNumber)
 	env.EqualBig(txOpts.Value, new(big.Int).Sub(newBalance, oldBalance), "unexpected deposited amount")
+	traceEveryBlock(env)
 }

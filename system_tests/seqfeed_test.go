@@ -37,7 +37,6 @@ import (
 	"github.com/offchainlabs/nitro/broadcaster/message"
 	"github.com/offchainlabs/nitro/execution"
 	"github.com/offchainlabs/nitro/execution/gethexec"
-	"github.com/offchainlabs/nitro/relay"
 	"github.com/offchainlabs/nitro/util/signature"
 	"github.com/offchainlabs/nitro/util/testhelpers"
 	"github.com/offchainlabs/nitro/wsbroadcastserver"
@@ -100,62 +99,8 @@ func TestSequencerFeed(t *testing.T) {
 		t.Fatal("Unexpected balance:", l2balance)
 	}
 
-	if logHandler.WasLogged(arbnode.BlockHashMismatchLogMsg) {
-		t.Fatal("BlockHashMismatchLogMsg was logged unexpectedly")
-	}
-}
-
-func TestRelayedSequencerFeed(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	builderSeq := NewNodeBuilder(ctx).DefaultConfig(t, false).DontParalellise()
-	builderSeq.nodeConfig.Feed.Output = *newBroadcasterConfigTest()
-	cleanupSeq := builderSeq.Build(t)
-	defer cleanupSeq()
-	seqInfo, seqNode, seqClient := builderSeq.L2Info, builderSeq.L2.ConsensusNode, builderSeq.L2.Client
-
-	bigChainId, err := seqClient.ChainID(ctx)
-	Require(t, err)
-
-	config := relay.ConfigDefault
-	port := testhelpers.AddrTCPPort(seqNode.BroadcastServer.ListenerAddr(), t)
-	config.Node.Feed.Input = *newBroadcastClientConfigTest(port)
-	config.Node.Feed.Output = *newBroadcasterConfigTest()
-	config.Chain.ID = bigChainId.Uint64()
-
-	feedErrChan := make(chan error, 10)
-	currentRelay, err := relay.NewRelay(&config, feedErrChan)
-	Require(t, err)
-	err = currentRelay.Start(ctx)
-	Require(t, err)
-	defer currentRelay.StopAndWait()
-
-	port = testhelpers.AddrTCPPort(currentRelay.GetListenerAddr(), t)
-	builder := NewNodeBuilder(ctx).DefaultConfig(t, false).DontParalellise()
-	builder.nodeConfig.Feed.Input = *newBroadcastClientConfigTest(port)
-	builder.takeOwnership = false
-	cleanup := builder.Build(t)
-	defer cleanup()
-	node, client := builder.L2.ConsensusNode, builder.L2.Client
-	StartWatchChanErr(t, ctx, feedErrChan, node)
-
-	seqInfo.GenerateAccount("User2")
-
-	tx := seqInfo.PrepareTx("Owner", "User2", seqInfo.TransferGas, big.NewInt(1e12), nil)
-
-	err = seqClient.SendTransaction(ctx, tx)
-	Require(t, err)
-
-	_, err = builderSeq.L2.EnsureTxSucceeded(tx)
-	Require(t, err)
-
-	_, err = WaitForTx(ctx, client, tx.Hash(), time.Second*5)
-	Require(t, err)
-	l2balance, err := client.BalanceAt(ctx, seqInfo.GetAddress("User2"), nil)
-	Require(t, err)
-	if l2balance.Cmp(big.NewInt(1e12)) != 0 {
-		t.Fatal("Unexpected balance:", l2balance)
+	if logHandler.WasLogged(arbnode.BlockHashFromFeedMismatchLogMsg) {
+		t.Fatal("BlockHashFromFeedMismatchLogMsg was logged unexpectedly")
 	}
 }
 
@@ -424,11 +369,11 @@ func testBlockHashComparison(t *testing.T, blockHash *common.Hash, mustMismatch 
 		t.Fatal("Unexpected balance:", l2balance)
 	}
 
-	mismatched := logHandler.WasLogged(arbnode.BlockHashMismatchLogMsg)
+	mismatched := logHandler.WasLogged(arbnode.BlockHashFromFeedMismatchLogMsg)
 	if mustMismatch && !mismatched {
-		t.Fatal("Failed to log BlockHashMismatchLogMsg")
+		t.Fatal("Failed to log BlockHashFromFeedMismatchLogMsg")
 	} else if !mustMismatch && mismatched {
-		t.Fatal("BlockHashMismatchLogMsg was logged unexpectedly")
+		t.Fatal("BlockHashFromFeedMismatchLogMsg was logged unexpectedly")
 	}
 }
 
@@ -495,8 +440,8 @@ func TestPopulateFeedBacklog(t *testing.T) {
 		t.Fatal("Unexpected balance:", balance)
 	}
 
-	if logHandler.WasLogged(arbnode.BlockHashMismatchLogMsg) {
-		t.Fatal("BlockHashMismatchLogMsg was logged unexpectedly")
+	if logHandler.WasLogged(arbnode.BlockHashFromFeedMismatchLogMsg) {
+		t.Fatal("BlockHashFromFeedMismatchLogMsg was logged unexpectedly")
 	}
 }
 
@@ -760,7 +705,7 @@ func TestSequencerFeedRestBackfill(t *testing.T) {
 	if !logHandler.WasLogged(broadcastclients.FeedGapLogMsg) {
 		t.Fatal("the feed gap was not detected")
 	}
-	if !logHandler.WasLogged(arbnode.BlockHashMismatchLogMsg) {
+	if !logHandler.WasLogged(arbnode.BlockHashFromFeedMismatchLogMsg) {
 		t.Fatal("the wrong block hash on a backfilled message was not checked")
 	}
 }

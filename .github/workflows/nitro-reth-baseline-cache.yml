@@ -1,0 +1,20 @@
+---
+name: nitro-reth-baseline-cache
+
+on:
+  workflow_dispatch: # disabled - was: workflow_dispatch, push
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    uses: ./.github/workflows/_nitro-reth-build-release.yml
+    secrets: inherit
+    with:
+      artifact-name: arb-reth-baseline-cache
+      cache-binary: true
